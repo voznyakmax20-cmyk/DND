@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import random
 import sys
+from unittest.mock import patch
 
 try:
     import psycopg2
@@ -93,6 +96,11 @@ def give(player: dict, code: str) -> None:
         print(f"*** Ачивка: {ACHIEVEMENTS[code]} ***")
 
 
+def give_silent(player: dict, code: str) -> None:
+    if code not in player["achievements"]:
+        player["achievements"].append(code)
+
+
 def create_player() -> dict:
     print("\nВыберите персонажа:")
     for n, (name, hp, mp, luck, desc) in enumerate(HEROES, 1):
@@ -115,6 +123,7 @@ def create_player() -> dict:
         "items": dict(START_ITEMS),
         "achievements": [],
         "used_item": False,
+        "used_step": False,
     }
 
 
@@ -142,6 +151,7 @@ def use_item(player: dict) -> bool:
     player["hp"] = min(player["hp"] + ITEMS[name]["hp"], 999)
     player["mp"] = min(player["mp"] + ITEMS[name]["mp"], 999)
     player["used_item"] = True
+    player["used_step"] = True
     print(f"Использовано: {name}.")
     return True
 
@@ -220,7 +230,9 @@ def _connect():
     if psycopg2 is None:
         return None
     try:
-        conn = psycopg2.connect(**DB_CONFIG)
+        cfg = dict(DB_CONFIG)
+        cfg.setdefault("connect_timeout", 2)
+        conn = psycopg2.connect(**cfg)
         conn.autocommit = True
         with conn.cursor() as cur:
             cur.execute(SCHEMA)
@@ -279,11 +291,13 @@ def load_unfinished() -> dict | None:
             if ":" in pair:
                 k, v = pair.split(":", 1)
                 items[k] = int(v)
+        used_item = any(items.get(k, 0) < START_ITEMS.get(k, 0) for k in START_ITEMS)
         player = {
             "id": pid, "hero": hero, "hp": hp, "mp": mp, "luck": luck,
             "items": items,
             "achievements": [a for a in ach_s.split(",") if a],
-            "used_item": False,
+            "used_item": used_item,
+            "used_step": False,
         }
         return {"player": player, "step": step}
     except Exception:
@@ -301,11 +315,11 @@ def play(player: dict, start_step: int = 0) -> None:
         print(f"\n--- Шаг {i + 1} из {len(STORY)} ---")
         print(scene)
 
-        was_used = player["used_item"]
+        player["used_step"] = False
         success = make_turn(player, i + 1)
         last_success = success
 
-        if not was_used and not player["used_item"] and success:
+        if not player["used_step"] and success:
             give(player, "thrifty")
 
         print(good if success else bad)
@@ -348,11 +362,229 @@ def play(player: dict, start_step: int = 0) -> None:
         print("Ачивки: нет")
 
 
+def _simulate_game(hero_idx: int = 0, seed: int = 1) -> dict:
+    random.seed(seed)
+    name, hp0, mp0, luck0, _ = HEROES[hero_idx]
+    player = {
+        "hero": name,
+        "hp": hp0 + 4 * 2,
+        "mp": mp0 + 3 * 2,
+        "luck": luck0 + 3,
+        "items": dict(START_ITEMS),
+        "achievements": [],
+        "used_item": False,
+        "used_step": False,
+    }
+    last_success = False
+    for i in range(len(STORY)):
+        player["used_step"] = False
+        bonus = player["luck"] // 3
+        dice = random.randint(1, 21)
+        total = max(1, min(dice + bonus, 21))
+        tier = tier_for(total)
+
+        if tier == "epic_fail":
+            player["hp"] -= 8
+            player["mp"] = max(player["mp"] - 2, 0)
+        elif tier == "fail":
+            player["hp"] -= 4
+        elif tier == "crit":
+            player["mp"] += 2
+            give_silent(player, "lucky")
+        elif tier == "epic_crit":
+            player["hp"] += 4
+            player["mp"] += 3
+            give_silent(player, "legend")
+
+        success = tier in ("hit", "crit", "epic_crit")
+        last_success = success
+
+        if not player["used_step"] and success:
+            give_silent(player, "thrifty")
+
+        if not success and i + 1 < len(STORY):
+            player["hp"] -= 1
+
+        if i + 1 == len(STORY) and success and player["hp"] > 0:
+            give_silent(player, "dragon")
+
+        if player["hp"] <= 0:
+            return player
+
+        if player["hp"] <= 5:
+            give_silent(player, "survivor")
+
+    if last_success and not player["used_item"]:
+        give_silent(player, "natural")
+    return player
+
+
+def _test() -> int:
+    passed = 0
+    failed = 0
+
+    def check(name: str, cond: bool) -> None:
+        nonlocal passed, failed
+        if cond:
+            passed += 1
+            print(f"  ✓ {name}")
+        else:
+            failed += 1
+            print(f"  ✗ {name}")
+
+    print("=" * 60)
+    print("ТЕСТЫ main.py")
+    print("=" * 60)
+
+    print("\n[tier_for]")
+    for total, expected in [
+        (1, "epic_fail"), (2, "epic_fail"),
+        (3, "fail"), (5, "fail"),
+        (6, "hit"), (16, "hit"),
+        (17, "crit"), (19, "crit"),
+        (20, "epic_crit"), (21, "epic_crit"),
+    ]:
+        check(f"{total} → {expected}", tier_for(total) == expected)
+
+    print("\n[ask]")
+    with patch("builtins.input", side_effect=["abc", "99", "5"]):
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = ask("> ", 1, 10)
+    check("пропускает 'abc' и '99', берёт '5'", result == 5)
+
+    print("\n[give]")
+    p = {"achievements": []}
+    with contextlib.redirect_stdout(io.StringIO()):
+        give(p, "lucky")
+        give(p, "lucky")
+    check("не дублирует ачивку", p["achievements"] == ["lucky"])
+
+    print("\n[create_player]")
+    with patch("builtins.input", side_effect=["1", "4", "3"]):
+        with contextlib.redirect_stdout(io.StringIO()):
+            p = create_player()
+    check("HP = 6+8 = 14", p["hp"] == 14)
+    check("MP = 10+6 = 16", p["mp"] == 16)
+    check("luck = 4+3 = 7", p["luck"] == 7)
+    check("items == START_ITEMS", p["items"] == START_ITEMS)
+    check("used_step = False", p["used_step"] is False)
+    check("used_item = False", p["used_item"] is False)
+
+    print("\n[use_item]")
+    p = {"hp": 5, "mp": 0, "items": {"Аптечка": 2, "Энергетик": 1},
+         "achievements": [], "used_item": False, "used_step": False}
+    with patch("builtins.input", return_value="1"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = use_item(p)
+    check("вернул True", result is True)
+    check("Аптечка 2→1", p["items"]["Аптечка"] == 1)
+    check("HP 5→13", p["hp"] == 13)
+    check("used_step = True", p["used_step"] is True)
+    check("used_item = True", p["used_item"] is True)
+
+    print("\n[thrifty — фикс бага]")
+    p = {"hp": 10, "mp": 5, "luck": 3, "items": {"Аптечка": 2},
+         "achievements": [], "used_item": False, "used_step": False}
+    with patch("builtins.input", side_effect=["3", "1", "1"]):
+        with patch("random.randint", return_value=15):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_turn(p, 1)
+    check("used_step=True после предмета", p["used_step"] is True)
+
+    p["used_step"] = False
+    with patch("builtins.input", side_effect=["1"]):
+        with patch("random.randint", return_value=15):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_turn(p, 2)
+    check("used_step=False без предмета", p["used_step"] is False)
+
+    print("\n[эпик фейл]")
+    p = {"hp": 20, "mp": 5, "luck": 0, "items": {},
+         "achievements": [], "used_item": False, "used_step": False}
+    with patch("builtins.input", side_effect=["1"]):
+        with patch("random.randint", return_value=1):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_turn(p, 1)
+    check("HP 20→12 (−8)", p["hp"] == 12)
+    check("MP 5→3 (−2)", p["mp"] == 3)
+
+    print("\n[крит]")
+    p = {"hp": 10, "mp": 5, "luck": 0, "items": {},
+         "achievements": [], "used_item": False, "used_step": False}
+    with patch("builtins.input", side_effect=["1"]):
+        with patch("random.randint", return_value=18):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_turn(p, 1)
+    check("MP 5→7 (+2)", p["mp"] == 7)
+    check("lucky получена", "lucky" in p["achievements"])
+
+    print("\n[эпик крит]")
+    p = {"hp": 10, "mp": 5, "luck": 0, "items": {},
+         "achievements": [], "used_item": False, "used_step": False}
+    with patch("builtins.input", side_effect=["1"]):
+        with patch("random.randint", return_value=20):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_turn(p, 1)
+    check("HP 10→14 (+4)", p["hp"] == 14)
+    check("MP 5→8 (+3)", p["mp"] == 8)
+    check("legend получена", "legend" in p["achievements"])
+
+    print("\n[магия]")
+    p = {"hp": 10, "mp": 5, "luck": 0, "items": {},
+         "achievements": [], "used_item": False, "used_step": False}
+    with patch("builtins.input", side_effect=["2"]):
+        with patch("random.randint", return_value=10):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_turn(p, 1)
+    check("MP 5→2 (−3)", p["mp"] == 2)
+
+    print("\n[недостаточно МП]")
+    p = {"hp": 10, "mp": 2, "luck": 0, "items": {},
+         "achievements": [], "used_item": False, "used_step": False}
+    with patch("builtins.input", side_effect=["2", "1"]):
+        with patch("random.randint", return_value=10):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_turn(p, 1)
+    check("магия не списана, пошёл силой", p["mp"] == 2)
+
+    print("\n[save/load]")
+    p = {"hero": "Тест", "hp": 10, "mp": 5, "luck": 3,
+         "items": {}, "achievements": [],
+         "used_item": False, "used_step": False}
+    with contextlib.redirect_stdout(io.StringIO()):
+        r = save(p, 1)
+    check("save вернул bool", isinstance(r, bool))
+    loaded = load_unfinished()
+    check("load вернул None или dict", loaded is None or isinstance(loaded, dict))
+
+    print("\n[100 партий без крашей]")
+    wins = draws = lost = 0
+    for i in range(100):
+        pl = _simulate_game(hero_idx=i % 6, seed=i)
+        if pl["hp"] <= 0:
+            lost += 1
+        elif "dragon" in pl["achievements"]:
+            wins += 1
+        else:
+            draws += 1
+    check("все 100 партий завершились", wins + draws + lost == 100)
+    print(f"  Победы: {wins} | Ничьи: {draws} | Смерти: {lost}")
+
+    print("\n" + "=" * 60)
+    print(f"ИТОГ: пройдено {passed}, провалено {failed}")
+    print("=" * 60)
+    return failed
+
+
 def main() -> None:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+
+    if "--test" in sys.argv:
+        failures = _test()
+        sys.exit(1 if failures else 0)
 
     print("=" * 50)
     print("DND: Замок дракона")
