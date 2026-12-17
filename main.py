@@ -433,7 +433,7 @@ def _test() -> int:
             print(f"  ✗ {name}")
 
     print("=" * 60)
-    print("ТЕСТЫ main.py")
+    print("DND: Ограбление по-петушиному")
     print("=" * 60)
 
     print("\n[tier_for]")
@@ -587,7 +587,7 @@ def main() -> None:
         sys.exit(1 if failures else 0)
 
     print("=" * 50)
-    print("DND: Замок дракона")
+    print("DND: Ограбление по-петушиному")
     print("=" * 50)
 
     try:
