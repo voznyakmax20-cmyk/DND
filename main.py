@@ -5,13 +5,11 @@ try:
 except ImportError:
     psycopg2 = None
 
-# Настройки базы: впишите свой пароль
 DB = {"host": "localhost", "dbname": "postgres", "user": "postgres", "password": "1234"}
 
 HEROES = ["Вредная девочка", "Мальчик из леса", "Биоволк",
           "3 супер качка", "Бабушка", "Петух"]
 
-# (что происходит, что будет при удаче, что будет при неудаче)
 STORY = [
     ("Ворота замка закрыты.", "Ворота открылись.", "Вы ушиблись и пролезли через дыру."),
     ("Во дворе спит пёс.", "Пёс вас не заметил.", "Пёс залаял и разбудил стражу."),
@@ -90,7 +88,7 @@ def make_turn(player):
         else:
             break
 
-    bonus = player["luck"] // 3          # автоматический модификатор
+    bonus = player["luck"] // 3  
     if choice == 2:
         player["mp"] -= 3
         bonus += 3
@@ -155,7 +153,7 @@ def main():
         success = make_turn(player)
         print(good if success else bad)
 
-        # неудача влияет на следующий шаг: в спешке теряется 1 ХП
+       
         if not success and step < 10:
             print("Из-за этого дальше будет труднее: -1 ХП.")
             player["hp"] -= 1
