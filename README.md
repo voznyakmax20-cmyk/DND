@@ -96,11 +96,6 @@ export DB_PASSWORD=postgres
 
 5. Запустить игру:
 python main.py
-text
-DND/
-├── main.py      # точка входа, игровой цикл
-├── README.md    # описание проекта
-
 
 Как играть
 Выбери персонажа из списка.
